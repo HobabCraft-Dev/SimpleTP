@@ -16,3 +16,5 @@ commands:
     description: SimpleTP tpadeny
   rtp:
     description: SimpleTP rtp
+  rtpq:
+    description: SimpleTP rtpq
