@@ -37,7 +37,7 @@ public class SimpleTP extends JavaPlugin implements Listener {
     private static final long RTP_COOLDOWN = 30_000;
     private static final int RTP_MIN = 150, RTP_MAX = 1000, RTP_TRIES = 30;
     private static final Set<String> COMMANDS =
-            Set.of("tpa", "tpahere", "tpaccept", "tpacancel", "tpadeny", "rtp");
+            Set.of("tpa", "tpahere", "tpaccept", "tpacancel", "tpadeny", "rtp", "rtpq");
 
     private record Request(UUID from, UUID to, boolean here, long created) {}
 
@@ -78,7 +78,8 @@ public class SimpleTP extends JavaPlugin implements Listener {
             case "tpaccept" -> answer(p, args);
             case "tpadeny" -> deny(p, args);
             case "tpacancel" -> cancel(p);
-            case "rtp" -> rtp(p);
+            case "rtp" -> openRtp(p);
+            case "rtpq" -> queue(p);
             default -> { }
         }
         return true;
@@ -257,58 +258,185 @@ public class SimpleTP extends JavaPlugin implements Listener {
         incoming.remove(id);
         incoming.values().forEach(map -> map.remove(id));
         searching.remove(id);
+        queue.remove(id);
     }
 
     // ---------- rtp ----------
 
-    private void rtp(Player p) {
-        if (p.getWorld().getEnvironment() != World.Environment.NORMAL) {
-            msg(p, "RTP only works in the overworld.", NamedTextColor.RED);
-            return;
-        }
-        long left = rtpUsed.getOrDefault(p.getUniqueId(), 0L) + RTP_COOLDOWN - System.currentTimeMillis();
-        if (left > 0) {
-            msg(p, "Wait " + (left / 1000 + 1) + " seconds.", NamedTextColor.RED);
-            return;
-        }
-        if (!searching.add(p.getUniqueId())) return;
-        msg(p, "Searching for a safe place...", NamedTextColor.GRAY);
-        search(p, p.getLocation(), 0);
+    private static final class RtpMenu implements InventoryHolder {
+        private Inventory inventory;
+        @Override public Inventory getInventory() { return inventory; }
     }
 
-    private void search(Player p, Location start, int tries) {
-        if (!p.isOnline() || p.isDead() || p.getWorld() != start.getWorld() || tries >= RTP_TRIES) {
+    private final Set<UUID> queue = new LinkedHashSet<>();
+
+    private void openRtp(Player p) {
+        RtpMenu menu = new RtpMenu();
+        menu.inventory = Bukkit.createInventory(menu, 27, Component.text("RTP"));
+        menu.inventory.setItem(11, item(Material.GRASS_BLOCK, "Overworld", NamedTextColor.GREEN));
+        menu.inventory.setItem(13, item(Material.NETHERRACK, "Nether", NamedTextColor.RED));
+        menu.inventory.setItem(15, item(Material.END_STONE, "End", NamedTextColor.BLACK));
+        p.openInventory(menu.inventory);
+    }
+
+    @EventHandler
+    public void onRtpClick(InventoryClickEvent e) {
+        if (!(e.getView().getTopInventory().getHolder() instanceof RtpMenu)) return;
+        e.setCancelled(true);
+        if (!(e.getWhoClicked() instanceof Player p)) return;
+        if (e.getClickedInventory() != e.getView().getTopInventory()) return;
+        World.Environment env = switch (e.getSlot()) {
+            case 11 -> World.Environment.NORMAL;
+            case 13 -> World.Environment.NETHER;
+            case 15 -> World.Environment.THE_END;
+            default -> null;
+        };
+        if (env == null) return;
+        getServer().getScheduler().runTask(this, () -> {
+            p.closeInventory();
+            rtp(p, env);
+        });
+    }
+
+    @EventHandler
+    public void onRtpDrag(InventoryDragEvent e) {
+        if (e.getView().getTopInventory().getHolder() instanceof RtpMenu) e.setCancelled(true);
+    }
+
+    private World world(World.Environment env) {
+        return getServer().getWorlds().stream().filter(w -> w.getEnvironment() == env).findFirst().orElse(null);
+    }
+
+    private boolean cooling(Player p) {
+        long left = rtpUsed.getOrDefault(p.getUniqueId(), 0L) + RTP_COOLDOWN - System.currentTimeMillis();
+        if (left > 0) msg(p, "Wait " + (left / 1000 + 1) + " seconds.", NamedTextColor.RED);
+        return left > 0;
+    }
+
+    private void rtp(Player p, World.Environment env) {
+        World world = world(env);
+        if (world == null) {
+            msg(p, "That world is not available.", NamedTextColor.RED);
+            return;
+        }
+        if (cooling(p) || !searching.add(p.getUniqueId())) return;
+        queue.remove(p.getUniqueId());
+        msg(p, "Searching for a safe place...", NamedTextColor.GRAY);
+
+        Location center = p.getWorld() == world ? p.getLocation() : world.getSpawnLocation();
+        int min = RTP_MIN, max = RTP_MAX;
+        if (env == World.Environment.THE_END) {
+            // 150-1000 around the main island is only void, outer islands start further out
+            center = new Location(world, 0, 0, 0);
+            min = 1000;
+            max = 2000;
+        }
+        findSpot(world, center.getX(), center.getZ(), min, max, 0, spot -> {
             searching.remove(p.getUniqueId());
-            if (p.isOnline()) msg(p, "No safe place found, try again.", NamedTextColor.RED);
+            if (!p.isOnline() || p.isDead()) return;
+            if (spot == null) msg(p, "No safe place found, try again.", NamedTextColor.RED);
+            else move(p, spot);
+        });
+    }
+
+    private void move(Player p, Location spot) {
+        p.leaveVehicle();
+        p.setFallDistance(0);
+        p.teleportAsync(spot).thenAccept(ok -> {
+            if (!ok) return;
+            rtpUsed.put(p.getUniqueId(), System.currentTimeMillis());
+            msg(p, "Teleported to " + spot.getBlockX() + ", " + spot.getBlockY() + ", " + spot.getBlockZ(),
+                    NamedTextColor.GREEN);
+        });
+    }
+
+    // looks for a safe place between min and max blocks from the center
+    private void findSpot(World world, double cx, double cz, int min, int max, int tries,
+                          java.util.function.Consumer<Location> done) {
+        if (tries >= RTP_TRIES) {
+            done.accept(null);
             return;
         }
         ThreadLocalRandom random = ThreadLocalRandom.current();
         double angle = random.nextDouble(Math.PI * 2);
-        // even spread over the whole ring between min and max
-        double distance = Math.sqrt(random.nextDouble((double) RTP_MIN * RTP_MIN, (double) RTP_MAX * RTP_MAX));
-        int x = (int) Math.floor(start.getX() + Math.cos(angle) * distance);
-        int z = (int) Math.floor(start.getZ() + Math.sin(angle) * distance);
-        World world = start.getWorld();
+        double distance = Math.sqrt(random.nextDouble((double) min * min, (double) max * max));
+        int x = (int) Math.floor(cx + Math.cos(angle) * distance);
+        int z = (int) Math.floor(cz + Math.sin(angle) * distance);
 
         world.getChunkAtAsync(x >> 4, z >> 4).thenAccept(chunk ->
                 getServer().getScheduler().runTask(this, () -> {
-                    Block ground = world.getHighestBlockAt(x, z, HeightMap.MOTION_BLOCKING_NO_LEAVES);
-                    Location target = ground.getLocation().add(0.5, 1, 0.5);
-                    if (!safe(ground) || !world.getWorldBorder().isInside(target)) {
-                        search(p, start, tries + 1);
-                        return;
+                    Block ground = ground(world, x, z);
+                    if (ground == null || !world.getWorldBorder().isInside(ground.getLocation())) {
+                        findSpot(world, cx, cz, min, max, tries + 1, done);
+                    } else {
+                        done.accept(ground.getLocation().add(0.5, 1, 0.5));
                     }
-                    target.setYaw(p.getLocation().getYaw());
-                    p.leaveVehicle();
-                    p.setFallDistance(0);
-                    p.teleportAsync(target).thenAccept(ok -> {
-                        searching.remove(p.getUniqueId());
-                        if (ok) {
-                            rtpUsed.put(p.getUniqueId(), System.currentTimeMillis());
-                            msg(p, "Teleported to " + x + ", " + target.getBlockY() + ", " + z, NamedTextColor.GREEN);
-                        }
-                    });
                 }));
+    }
+
+    private Block ground(World world, int x, int z) {
+        if (world.getEnvironment() != World.Environment.NETHER) {
+            Block top = world.getHighestBlockAt(x, z, HeightMap.MOTION_BLOCKING_NO_LEAVES);
+            return safe(top) ? top : null;
+        }
+        for (int y = 100; y > 31; y--) { // below the bedrock roof, above the lava sea
+            Block block = world.getBlockAt(x, y, z);
+            if (safe(block)) return block;
+        }
+        return null;
+    }
+
+    // ---------- rtp queue ----------
+
+    private void queue(Player p) {
+        UUID id = p.getUniqueId();
+        if (queue.remove(id)) {
+            msg(p, "You left the RTP queue.", NamedTextColor.RED);
+            return;
+        }
+        if (cooling(p) || searching.contains(id)) return;
+        queue.add(id);
+        if (queue.size() < 2) {
+            msg(p, "Waiting for another player... /rtpq to leave.", NamedTextColor.GREEN);
+            getServer().broadcast(Component.text(p.getName() + " is waiting in the RTP queue. /rtpq to fight!",
+                    NamedTextColor.YELLOW));
+            return;
+        }
+        Iterator<UUID> it = queue.iterator();
+        Player first = getServer().getPlayer(it.next());
+        Player second = getServer().getPlayer(it.next());
+        queue.clear();
+        World world = world(World.Environment.NORMAL);
+        if (first == null || second == null || world == null) return;
+        searching.add(first.getUniqueId());
+        searching.add(second.getUniqueId());
+        msg(first, "Opponent found: " + second.getName(), NamedTextColor.GOLD);
+        msg(second, "Opponent found: " + first.getName(), NamedTextColor.GOLD);
+
+        Location center = world.getSpawnLocation();
+        Runnable fail = () -> {
+            searching.remove(first.getUniqueId());
+            searching.remove(second.getUniqueId());
+            for (Player player : List.of(first, second)) {
+                if (player.isOnline()) msg(player, "Match cancelled, try /rtpq again.", NamedTextColor.RED);
+            }
+        };
+        findSpot(world, center.getX(), center.getZ(), RTP_MIN, RTP_MAX, 0, a -> {
+            if (a == null) {
+                fail.run();
+                return;
+            }
+            findSpot(world, a.getX(), a.getZ(), 10, 25, 0, b -> {
+                if (b == null || !first.isOnline() || !second.isOnline() || first.isDead() || second.isDead()) {
+                    fail.run();
+                    return;
+                }
+                searching.remove(first.getUniqueId());
+                searching.remove(second.getUniqueId());
+                move(first, a);
+                move(second, b);
+            });
+        });
     }
 
     private boolean safe(Block ground) {
